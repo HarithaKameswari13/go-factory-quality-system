@@ -1,269 +1,102 @@
 # Go Factory Quality System
 
-A containerized, distributed factory quality monitoring backend built with **Go, gRPC, REST APIs, MySQL and Docker Compose**.
+A small factory quality-check backend built with **Go, gRPC, REST, MySQL and Docker Compose**.
 
-The system receives manufacturing measurements through an HTTP API, delegates quality validation to an independent gRPC service, and asynchronously persists the results using Go channels and background workers.
+A machine sends a measurement (for example, the torque of a wheel bolt). The system checks whether the value is inside the allowed range and saves the result in MySQL.
 
-The project explores service decomposition, inter-service communication, concurrent processing, database integration and containerized deployment.
+## Services
+
+| Service | What it does | Technology |
+|---|---|---|
+| Receiver | Receives measurements over REST, asks the Checker, saves results | Go, Gorilla Mux |
+| Checker | Checks a value against the allowed range for its component | Go, gRPC |
+| MySQL | Stores all measurement results | MySQL 8.4 |
 
 ## Architecture
 
-The application consists of three independently running services.
-
-| Component | Responsibility | Technology |
-|---|---|---|
-| Receiver | Exposes REST endpoints, accepts measurements and coordinates processing | Go, Gorilla Mux |
-| Checker | Validates measurements against predefined quality ranges | Go, gRPC |
-| Database | Stores measurement results and vehicle history | MySQL |
-
-### System Architecture
-
 ```text
-                 External Client
-                       |
-                       | HTTP / JSON
-                       v
-              +-------------------+
-              |  Receiver Service |
-              |                   |
-              |   REST API        |
-              +-------------------+
-                       |
-                       | Submit measurement
-                       v
-              +-------------------+
-              |    Go Channel     |
-              |  In-memory Queue  |
-              +-------------------+
-                       |
-                       v
-              +-------------------+
-              | Background Worker |
-              +-------------------+
-                       |
-                +------+------+
-                |             |
-                v             v
-          +-----------+  +-----------+
-          |  Checker  |  |   MySQL   |
-          |   gRPC    |  | Database  |
-          +-----------+  +-----------+
+               Client (machine)
+                     |
+                     | POST /measurements (JSON)
+                     v
++------------------ Receiver ------------------+
+|                                              |
+|   HTTP handler  ----------------------------------gRPC---->  Checker
+|        |        <------------- valid / invalid -----------
+|        |                                     |
+|        | put result in channel               |
+|        v                                     |
+|   Go channel (in-memory queue)               |
+|        |                                     |
+|        v                                     |
+|   Worker goroutines (x3)                     |
+|                                              |
++--------+-------------------------------------+
+         | INSERT
+         v
+       MySQL
 ```
 
-## Measurement Processing Flow
+## How a measurement is processed
 
-1. A client submits a manufacturing measurement through the REST API.
-2. The receiver validates the incoming request and places the measurement into a Go channel.
-3. The receiver responds with HTTP `202 Accepted`, indicating that the measurement has been queued for processing.
-4. A background worker retrieves the measurement from the channel.
-5. The worker sends a gRPC request to the Checker service.
-6. The Checker evaluates the measurement against predefined component-specific acceptance ranges.
-7. The worker receives the validation result and persists the measurement, including its validity status, in MySQL.
-8. Clients can retrieve previously processed measurements through the vehicle history endpoint.
+1. The client sends a measurement to `POST /measurements`.
+2. The handler calls the Checker service over gRPC.
+3. The Checker compares the value with the allowed range for that component and returns valid or invalid.
+4. The handler puts the result into a Go channel and returns the check result to the client.
+5. Worker goroutines take results from the channel and save them to MySQL concurrently.
 
-## Concurrency and Asynchronous Processing
+## Concurrency
 
-The receiver separates HTTP request handling from measurement validation and database persistence.
+At startup, the Receiver creates a buffered channel (`QUEUE_SIZE`) and starts several worker goroutines (`WORKERS`).
 
-Instead of performing all operations within the HTTP request lifecycle, measurements are submitted to an in-memory Go channel and processed by background goroutines.
+The handler does not write to the database itself. It puts the result into the channel, and the worker goroutines save results to MySQL in parallel. This way, the client does not wait for the database write.
 
-This design provides:
+## gRPC contract
 
-- Decoupling between request handling and background processing.
-- Faster HTTP acknowledgements without waiting for database insertion.
-- Independent processing of queued measurements.
-- A foundation for concurrent processing through multiple workers.
+The Receiver and the Checker communicate through the contract in `proto/checker.proto`:
 
-The current implementation uses an in-memory queue. Consequently, queued measurements are not durable and can be lost if the receiver process terminates before processing them.
+```proto
+service Checker {
+    rpc CheckMeasurement (CheckRequest) returns (CheckResponse);
+}
 
-For production environments, a persistent messaging solution would be required.
-
-## Inter-Service Communication
-
-The Receiver and Checker are separate Go services communicating through gRPC.
-
-The service contract is defined using Protocol Buffers in:
-
-```text
-proto/checker.proto
+message CheckRequest  { string component = 1; double value = 2; }
+message CheckResponse { bool valid = 1; }
 ```
 
-Generated Go protobuf and gRPC definitions are located in:
+The generated Go code is in `internal/checkerpb/`.
 
-```text
-internal/checkerpb/
-```
+## Allowed ranges
 
-The Checker exposes a measurement validation RPC. It receives the component name and measurement value and returns a validation result.
+The ranges are defined in the Checker service:
 
-This separation keeps quality validation logic independent of HTTP request handling and allows the services to be developed and deployed separately.
-
-## Quality Validation
-
-The Checker maintains component-specific acceptance ranges.
-
-Current example validation rules:
-
-| Component | Minimum | Maximum |
+| Component | Min | Max |
 |---|---:|---:|
-| Wheel bolts | 20 | 25 |
-| Battery | 20 | 25 |
+| `wheel_bolts` | 20 | 25 |
+| `battery` | 20 | 25 |
 
-These ranges are defined in the Checker service and can be modified independently of the Receiver.
+An unknown component is treated as invalid.
 
-## Database and Persistence
+## Database
 
-MySQL is used to maintain measurement history.
+Table `measurements` (created by `db/init.sql`):
 
-The database stores information such as:
-
-- Vehicle identification number (VIN).
-- Component name.
-- Measured value.
-- Validation result.
-- Measurement processing timestamp.
-
-Database initialization is handled through:
-
-```text
-db/init.sql
-```
-
-The Receiver uses Go's `database/sql` package and the MySQL driver to interact with the database.
-
-Database connection details are supplied through environment variables rather than hardcoded into the application.
-
-## Technology Stack
-
-| Technology | Purpose |
+| Column | Meaning |
 |---|---|
-| Go | Backend services and concurrent processing |
-| Gorilla Mux | HTTP routing |
-| gRPC | Inter-service communication |
-| Protocol Buffers | Service contract and message definitions |
-| MySQL | Persistent data storage |
-| Go channels | In-memory measurement queue |
-| Goroutines | Background processing |
-| Docker | Containerization |
-| Docker Compose | Multi-service orchestration |
+| `id` | auto-increment ID |
+| `vin` | vehicle identification number |
+| `component` | component name |
+| `measured_value` | the measured value |
+| `is_valid` | result of the check |
+| `checked_at` | time the result was saved |
 
-## Project Structure
+There is an index on `(vin, checked_at)` to find a vehicle's measurements quickly.
 
-```text
-go-factory-quality-system/
-│
-├── cmd/
-│   ├── receiver/
-│   │   └── main.go
-│   │
-│   └── checker/
-│       └── main.go
-│
-├── internal/
-│   └── checkerpb/
-│       ├── checker.pb.go
-│       └── checker_grpc.pb.go
-│
-├── proto/
-│   └── checker.proto
-│
-├── db/
-│   └── init.sql
-│
-├── Dockerfile
-├── docker-compose.yml
-├── .env.example
-├── .gitignore
-├── go.mod
-├── go.sum
-└── README.md
-```
+## API
 
-## Getting Started
+### `POST /measurements`
 
-### Prerequisites
-
-- Docker Desktop
-- Docker Compose
-- Git
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/HarithaKameswari13/go-factory-quality-system.git
-
-cd go-factory-quality-system
-```
-
-### 2. Configure environment variables
-
-Create a local `.env` file from the example:
-
-**Windows PowerShell:**
-
-```powershell
-Copy-Item .env.example .env
-```
-
-**Linux / macOS:**
-
-```bash
-cp .env.example .env
-```
-
-Review the configuration before starting the services.
-
-The example credentials are intended for local development only.
-
-### 3. Start the services
-
-```bash
-docker compose up --build
-```
-
-Docker Compose builds and starts the Receiver, Checker and MySQL services.
-
-The HTTP API is available at:
-
-```text
-http://localhost:8080
-```
-
-### 4. Stop the services
-
-```bash
-docker compose down
-```
-
-To also remove the database volume and its stored data:
-
-```bash
-docker compose down -v
-```
-
-**Warning:** Removing the volume permanently deletes the persisted database data.
-
-## API Reference
-
-### Health Check
-
-**GET** `/health`
-
-Checks the receiver and database availability.
-
-Example:
-
-```bash
-curl http://localhost:8080/health
-```
-
-### Submit a Measurement
-
-**POST** `/measurements`
-
-Accepts a manufacturing measurement for asynchronous validation and storage.
-
-Example request:
+Request:
 
 ```json
 {
@@ -273,61 +106,56 @@ Example request:
 }
 ```
 
-Example response:
+Response (valid measurement):
 
 ```json
-{
-  "status": "accepted",
-  "message": "Measurement queued for checking and storage"
-}
+{ "valid": true }
 ```
 
-HTTP status: `202 Accepted`
+Errors:
+- `400` – invalid JSON
+- `500` – the Checker service could not be reached
 
-A successful response indicates that the measurement was accepted into the processing queue. It does not guarantee that validation and database persistence have completed.
+## Run it
 
-### Retrieve Vehicle Measurement History
+```bash
+cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
+docker compose up --build
+```
 
-**GET** `/cars/{vin}/history`
-
-Retrieves the stored measurement history for a specific vehicle.
+The Receiver listens on `http://localhost:8080`, the Checker on port `50051`.
 
 Example:
 
 ```bash
-curl http://localhost:8080/cars/VIN123/history
+curl -X POST http://localhost:8080/measurements \
+  -H "Content-Type: application/json" \
+  -d '{"vin":"VIN123","component":"wheel_bolts","value":22}'
 ```
 
-The response includes the recorded measurements and their validation results.
+Stop:
 
-## Design Decisions and Engineering Trade-offs
+```bash
+docker compose down        # keep the data
+docker compose down -v     # also delete the database volume
+```
 
-### 1. Asynchronous processing
+## Project structure
 
-Background processing decouples HTTP request handling from validation and database operations.
+```text
+cmd/receiver/main.go      Receiver service (REST, channel, worker goroutines)
+cmd/checker/main.go       Checker service (gRPC)
+proto/checker.proto       gRPC contract
+internal/checkerpb/       generated gRPC code
+db/init.sql               database table
+docker-compose.yml        runs MySQL, Checker and Receiver
+Dockerfile
+.env.example
+```
 
-This improves request responsiveness but introduces eventual processing and delivery considerations.
+## Known limitations and next steps
 
-### 2. Service separation
-
-The Receiver and Checker have separate responsibilities and communicate through a defined gRPC contract.
-
-This reduces coupling between the API layer and business validation logic.
-
-### 3. In-memory queue
-
-Go channels provide a lightweight mechanism for coordinating concurrent workers without introducing an external messaging dependency.
-
-The trade-off is that queued messages are not persisted across process restarts.
-
-### 4. Environment-based configuration
-
-Database credentials and connection settings are supplied through environment variables.
-
-This keeps configuration separate from application source code and allows different environments to use different settings.
-
-
-
-**Project:** Go Factory Quality System  
-**Language:** Go  
-**Repository:** [HarithaKameswari13/go-factory-quality-system](https://github.com/HarithaKameswari13/go-factory-quality-system)
+- **Data can be lost:** the channel is in memory. If the Receiver crashes, results still in the channel are lost, and a failed database insert is only logged. Next step: use Kafka instead of the channel.
+- **Invalid results return `{}`:** the generated Protobuf struct uses `omitempty`, so `valid: false` is left out of the JSON response.
+- **No encryption between services:** the gRPC connection uses `grpc.WithInsecure()`. Fine for local use; production would use TLS.
+- **No read endpoint yet:** a `GET /cars/{vin}/history` endpoint would show all measurements of one vehicle.
