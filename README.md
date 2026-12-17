@@ -14,28 +14,29 @@ A machine sends a measurement (for example, the torque of a wheel bolt). The sys
 
 ## Architecture
 
-```text
-               Client (machine)
-                     |
-                     | POST /measurements (JSON)
-                     v
-+------------------ Receiver ------------------+
-|                                              |
-|   HTTP handler  ----------------------------------gRPC---->  Checker
-|        |        <------------- valid / invalid -----------
-|        |                                     |
-|        | put result in channel               |
-|        v                                     |
-|   Go channel (in-memory queue)               |
-|        |                                     |
-|        v                                     |
-|   Worker goroutines (x3)                     |
-|                                              |
-+--------+-------------------------------------+
+          Client (machine)
+                |
+                | POST /measurements (JSON)
+                v
++--------------- Receiver ---------------+          +------------ Checker ------------+
+|                                        |          |                                 |
+|   HTTP handler  ---- request --------> |--gRPC--->|   CheckMeasurement              |
+|   (receiveMeasurement)  <-- result --- |<---------|   - looks up the allowed range  |
+|        |                               |          |   - returns valid / invalid     |
+|        | put result in channel         |          |                                 |
+|        v                               |          |   Ranges:                       |
+|   Go channel (in-memory queue, 100)    |          |   wheel_bolts   20 - 25         |
+|        |                               |          |   battery       20 - 25         |
+|        v                               |          |                                 |
+|   Worker goroutines (x3)               |          +---------------------------------+
+|                                        |
++--------+-------------------------------+
+         |
          | INSERT
          v
-       MySQL
-```
++------------ MySQL ------------+
+|   table: measurements         |
++-------------------------------+
 
 ## How a measurement is processed
 
