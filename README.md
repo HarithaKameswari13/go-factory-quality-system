@@ -13,6 +13,8 @@ A machine sends a measurement (for example, the torque of a wheel bolt). The sys
 | MySQL | Stores all measurement results | MySQL 8.4 |
 
 ## Architecture
+
+```text
           Client (machine)
                 |
                 | POST /measurements (JSON)
@@ -23,9 +25,9 @@ A machine sends a measurement (for example, the torque of a wheel bolt). The sys
 |   (receiveMeasurement)  <-- result --- |<---------|   - looks up the allowed range  |
 |        |                               |          |   - returns valid / invalid     |
 |        | put result in channel         |          |                                 |
-|        v                               |          |   Ranges:                       |
-|   Go channel (in-memory queue, 100)    |          |   wheel_bolts   20 - 25         |
-|        |                               |          |   battery       20 - 25         |
+|        v                               |          |                                 |
+|   Go channel (in-memory  queue )    |             |                                 |
+|        |                               |          |                                 |
 |        v                               |          |                                 |
 |   Worker goroutines (x3)               |          +---------------------------------+
 |                                        |
@@ -36,6 +38,7 @@ A machine sends a measurement (for example, the torque of a wheel bolt). The sys
 +------------ MySQL ------------+
 |   table: measurements         |
 +-------------------------------+
+```
 
 ## How a measurement is processed
 
