@@ -13,7 +13,6 @@ A machine sends a measurement (for example, the torque of a wheel bolt). The sys
 | MySQL | Stores all measurement results | MySQL 8.4 |
 
 ## Architecture
-
           Client (machine)
                 |
                 | POST /measurements (JSON)
